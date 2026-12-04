@@ -20,41 +20,57 @@ on:
         required: false
     outputs:
       release_url:
-        value: ${{ jobs.publish.outputs.release_url }}
+        value: ${{ jobs.build.outputs.release_url }}
 
 permissions: {}
 
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' && github.event.repository.private == true && github.event.repository.fork == false && startsWith(github.ref, 'refs/heads/')
-    permissions:
-      contents: read
-    uses: ./.github/workflows/bundle.yml
-    with:
-      target: ${{ inputs.target }}
-      source_repositories: ${{ inputs.source_repositories }}
-    secrets:
-      source_app_client_id: ${{ secrets.source_app_client_id }}
-      source_app_private_key: ${{ secrets.source_app_private_key }}
-      maven_settings_xml: ${{ secrets.maven_settings_xml }}
-
-  publish:
-    needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 55
     permissions:
-      actions: read
       contents: write
     outputs:
       release_url: ${{ steps.release.outputs.release_url }}
     steps:
-      - name: Receive the exact artifact from the build job
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Check out the trusted calling commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          artifact-ids: ${{ needs.build.outputs.artifact_id }}
-          path: ${{ runner.temp }}/release-bundle
-          merge-multiple: true
-          digest-mismatch: error
+          ref: ${{ github.sha }}
+          path: caller-source
+          persist-credentials: false
+
+      - name: Validate additional repository names
+        shell: bash
+        env:
+          SOURCE_REPOSITORIES: ${{ inputs.source_repositories }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$SOURCE_REPOSITORIES" &&
+                ! "$SOURCE_REPOSITORIES" =~ ^[a-zA-Z0-9_.-]+(,[a-zA-Z0-9_.-]+)*$ ]]; then
+            echo "Use a comma-separated list of repository names without spaces." >&2
+            exit 1
+          fi
+
+      - name: Issue a read-only token for additional source repositories
+        if: inputs.source_repositories != ''
+        id: source
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.source_app_client_id }}
+          private-key: ${{ secrets.source_app_private_key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.source_repositories }}
+          permission-contents: read
+
+      - name: Build and bundle
+        uses: Lovappen/tryfun-tavern-ci/.github/actions/bundle@2cb876ef7226697f235bd97d17b5e716890a567b
+        with:
+          target: ${{ inputs.target }}
+          source-directory: caller-source
+          source-token: ${{ steps.source.outputs.token }}
+          maven-settings: ${{ secrets.maven_settings_xml }}
 
       - name: Verify commit and bundle, then publish in the calling repository
         id: release
@@ -64,7 +80,7 @@ jobs:
           BUILD_TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/release-bundle"
+          cd "$RUNNER_TEMP/tavern-ci/bundle"
           for name in bundle.tar.gz build.json; do
             test -f "$name"
             test ! -L "$name"
@@ -84,13 +100,18 @@ jobs:
             --notes "Source commit: $GITHUB_SHA. Bundle SHA-256: $digest."
 
           release_id=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
-          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" > "$RUNNER_TEMP/release-assets.json"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" > "$RUNNER_TEMP/tavern-ci/release-assets.json"
           for name in bundle.tar.gz build.json; do
             local_digest=$(sha256sum "$name" | cut -d ' ' -f 1)
             jq -e --arg name "$name" --arg digest "sha256:$local_digest" \
               'any(.[]; .name == $name and .state == "uploaded" and .digest == $digest)' \
-              "$RUNNER_TEMP/release-assets.json" > /dev/null
+              "$RUNNER_TEMP/tavern-ci/release-assets.json" > /dev/null
           done
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
           release_url=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
           printf 'release_url=%s\n' "$release_url" >> "$GITHUB_OUTPUT"
+
+      - name: Clean the checkout and local bundle
+        if: always()
+        shell: bash
+        run: rm -rf -- "$GITHUB_WORKSPACE/caller-source" "$RUNNER_TEMP/tavern-ci"
