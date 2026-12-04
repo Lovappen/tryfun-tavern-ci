@@ -27,89 +27,16 @@ permissions: {}
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' && github.event.repository.private == true && github.event.repository.fork == false && startsWith(github.ref, 'refs/heads/')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
     permissions:
       contents: read
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
-    steps:
-      - name: Check out the calling commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Validate the build target and repository scope
-        shell: bash
-        env:
-          BUILD_TARGET: ${{ inputs.target }}
-          SOURCE_REPOSITORIES: ${{ inputs.source_repositories }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$BUILD_TARGET" =~ ^[a-z][a-z0-9_-]{0,31}$ ]]; then
-            echo "Invalid build target." >&2
-            exit 1
-          fi
-          if [[ -n "$SOURCE_REPOSITORIES" &&
-                ! "$SOURCE_REPOSITORIES" =~ ^[a-zA-Z0-9_.-]+(,[a-zA-Z0-9_.-]+)*$ ]]; then
-            echo "Use a comma-separated list of repository names without spaces." >&2
-            exit 1
-          fi
-
-      - name: Issue a read-only token for additional source repositories
-        if: inputs.source_repositories != ''
-        id: source
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.source_app_client_id }}
-          private-key: ${{ secrets.source_app_private_key }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ inputs.source_repositories }}
-          permission-contents: read
-
-      - name: Build
-        shell: bash
-        env:
-          BUILD_TARGET: ${{ inputs.target }}
-          SOURCE_READ_TOKEN: ${{ steps.source.outputs.token }}
-          MAVEN_SETTINGS_XML: ${{ secrets.maven_settings_xml }}
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          umask 077
-          export MAVEN_SETTINGS_FILE=""
-          if [[ -n "$MAVEN_SETTINGS_XML" ]]; then
-            MAVEN_SETTINGS_FILE=$(mktemp "$RUNNER_TEMP/maven-settings.XXXXXX")
-            printf '%s' "$MAVEN_SETTINGS_XML" > "$MAVEN_SETTINGS_FILE"
-          fi
-          unset MAVEN_SETTINGS_XML
-          trap 'if [[ -n "$MAVEN_SETTINGS_FILE" ]]; then rm -f -- "$MAVEN_SETTINGS_FILE"; fi' EXIT
-
-          output_dir=$(mktemp -d "$RUNNER_TEMP/build-output.XXXXXX")
-          bash .github/tavern-ci/build.sh "$BUILD_TARGET" "$output_dir"
-
-          if [[ -z "$(find "$output_dir" -type f -print -quit)" ||
-                -n "$(find "$output_dir" ! -type f ! -type d -print -quit)" ]]; then
-            echo "Expected build output containing only directories and regular files." >&2
-            exit 1
-          fi
-          mkdir "$RUNNER_TEMP/release-bundle"
-          tar --sort=name -czf "$RUNNER_TEMP/release-bundle/bundle.tar.gz" -C "$output_dir" .
-          cd "$RUNNER_TEMP/release-bundle"
-          digest=$(sha256sum bundle.tar.gz | cut -d ' ' -f 1)
-          jq -n --arg source_sha "$GITHUB_SHA" --arg target "$BUILD_TARGET" --arg bundle_sha256 "$digest" \
-            '{source_sha: $source_sha, target: $target, bundle_sha256: $bundle_sha256}' > build.json
-
-      - name: Hand off the bundle within the private workflow run
-        id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: private-build-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/release-bundle
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
+    uses: ./.github/workflows/bundle.yml
+    with:
+      target: ${{ inputs.target }}
+      source_repositories: ${{ inputs.source_repositories }}
+    secrets:
+      source_app_client_id: ${{ secrets.source_app_client_id }}
+      source_app_private_key: ${{ secrets.source_app_private_key }}
+      maven_settings_xml: ${{ secrets.maven_settings_xml }}
 
   publish:
     needs: build
