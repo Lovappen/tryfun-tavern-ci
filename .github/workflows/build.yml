@@ -1,0 +1,169 @@
+name: Build and publish a private release
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: Build target understood by the caller's build script
+        type: string
+        default: all
+      source_repositories:
+        description: Optional repository names for a read-only App token (same owner)
+        type: string
+        default: ""
+    secrets:
+      source_app_client_id:
+        required: false
+      source_app_private_key:
+        required: false
+      maven_settings_xml:
+        required: false
+    outputs:
+      release_url:
+        value: ${{ jobs.publish.outputs.release_url }}
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' && github.event.repository.private == true && github.event.repository.fork == false && startsWith(github.ref, 'refs/heads/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Check out the calling commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Validate the build target and repository scope
+        shell: bash
+        env:
+          BUILD_TARGET: ${{ inputs.target }}
+          SOURCE_REPOSITORIES: ${{ inputs.source_repositories }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BUILD_TARGET" =~ ^[a-z][a-z0-9_-]{0,31}$ ]]; then
+            echo "Invalid build target." >&2
+            exit 1
+          fi
+          if [[ -n "$SOURCE_REPOSITORIES" &&
+                ! "$SOURCE_REPOSITORIES" =~ ^[a-zA-Z0-9_.-]+(,[a-zA-Z0-9_.-]+)*$ ]]; then
+            echo "Use a comma-separated list of repository names without spaces." >&2
+            exit 1
+          fi
+
+      - name: Issue a read-only token for additional source repositories
+        if: inputs.source_repositories != ''
+        id: source
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.source_app_client_id }}
+          private-key: ${{ secrets.source_app_private_key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.source_repositories }}
+          permission-contents: read
+
+      - name: Build
+        shell: bash
+        env:
+          BUILD_TARGET: ${{ inputs.target }}
+          SOURCE_READ_TOKEN: ${{ steps.source.outputs.token }}
+          MAVEN_SETTINGS_XML: ${{ secrets.maven_settings_xml }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          umask 077
+          export MAVEN_SETTINGS_FILE=""
+          if [[ -n "$MAVEN_SETTINGS_XML" ]]; then
+            MAVEN_SETTINGS_FILE=$(mktemp "$RUNNER_TEMP/maven-settings.XXXXXX")
+            printf '%s' "$MAVEN_SETTINGS_XML" > "$MAVEN_SETTINGS_FILE"
+          fi
+          unset MAVEN_SETTINGS_XML
+          trap 'if [[ -n "$MAVEN_SETTINGS_FILE" ]]; then rm -f -- "$MAVEN_SETTINGS_FILE"; fi' EXIT
+
+          output_dir=$(mktemp -d "$RUNNER_TEMP/build-output.XXXXXX")
+          bash .github/tavern-ci/build.sh "$BUILD_TARGET" "$output_dir"
+
+          if [[ -z "$(find "$output_dir" -type f -print -quit)" ||
+                -n "$(find "$output_dir" ! -type f ! -type d -print -quit)" ]]; then
+            echo "Expected build output containing only directories and regular files." >&2
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/release-bundle"
+          tar --sort=name -czf "$RUNNER_TEMP/release-bundle/bundle.tar.gz" -C "$output_dir" .
+          cd "$RUNNER_TEMP/release-bundle"
+          digest=$(sha256sum bundle.tar.gz | cut -d ' ' -f 1)
+          jq -n --arg source_sha "$GITHUB_SHA" --arg target "$BUILD_TARGET" --arg bundle_sha256 "$digest" \
+            '{source_sha: $source_sha, target: $target, bundle_sha256: $bundle_sha256}' > build.json
+
+      - name: Hand off the bundle within the private workflow run
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: private-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-bundle
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      release_url: ${{ steps.release.outputs.release_url }}
+    steps:
+      - name: Receive the exact artifact from the build job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/release-bundle
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Verify commit and bundle, then publish in the calling repository
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release-bundle"
+          for name in bundle.tar.gz build.json; do
+            test -f "$name"
+            test ! -L "$name"
+          done
+          digest=$(sha256sum bundle.tar.gz | cut -d ' ' -f 1)
+          jq -e --arg sha "$GITHUB_SHA" --arg target "$BUILD_TARGET" --arg digest "$digest" \
+            '.source_sha == $sha and .target == $target and .bundle_sha256 == $digest' build.json > /dev/null
+
+          gh api "repos/$GITHUB_REPOSITORY" | jq -e '.private and (.fork | not)' > /dev/null
+          tag="ci-${BUILD_TARGET}-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)
+          test "$tag_sha" = "$GITHUB_SHA"
+          gh release create "$tag" bundle.tar.gz build.json --verify-tag --draft --prerelease \
+            --repo "$GITHUB_REPOSITORY" --title "CI $BUILD_TARGET $GITHUB_SHA" \
+            --notes "Source commit: $GITHUB_SHA. Bundle SHA-256: $digest."
+
+          release_id=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" > "$RUNNER_TEMP/release-assets.json"
+          for name in bundle.tar.gz build.json; do
+            local_digest=$(sha256sum "$name" | cut -d ' ' -f 1)
+            jq -e --arg name "$name" --arg digest "sha256:$local_digest" \
+              'any(.[]; .name == $name and .state == "uploaded" and .digest == $digest)' \
+              "$RUNNER_TEMP/release-assets.json" > /dev/null
+          done
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
+          release_url=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
+          printf 'release_url=%s\n' "$release_url" >> "$GITHUB_OUTPUT"
