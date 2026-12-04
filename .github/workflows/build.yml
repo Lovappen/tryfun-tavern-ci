@@ -1,117 +1,46 @@
-name: Build and publish a private release
+name: Public CI dispatch
 
 on:
-  workflow_call:
+  workflow_dispatch:
     inputs:
-      target:
-        description: Build target understood by the caller's build script
-        type: string
-        default: all
-      source_repositories:
-        description: Optional repository names for a read-only App token (same owner)
-        type: string
-        default: ""
-    secrets:
-      source_app_client_id:
-        required: false
-      source_app_private_key:
-        required: false
-      maven_settings_xml:
-        required: false
-    outputs:
-      release_url:
-        value: ${{ jobs.build.outputs.release_url }}
+      mode:
+        description: Execution mode
+        required: true
+        type: choice
+        default: synthetic
+        options:
+          - synthetic
+          - controlled
 
 permissions: {}
 
 jobs:
-  build:
-    if: github.event_name == 'workflow_dispatch' && github.event.repository.private == true && github.event.repository.fork == false && startsWith(github.ref, 'refs/heads/')
+  dispatch:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 5
     permissions:
-      contents: write
-    outputs:
-      release_url: ${{ steps.release.outputs.release_url }}
+      contents: read
     steps:
-      - name: Check out the trusted calling commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: caller-source
-          persist-credentials: false
-
-      - name: Validate additional repository names
+      - name: Validate dispatch
         shell: bash
         env:
-          SOURCE_REPOSITORIES: ${{ inputs.source_repositories }}
+          TRUSTED_DISPATCH: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'Lovappen/tryfun-tavern-ci' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.repository.fork == false && github.event.repository.private == false }}
+          ENABLED_MODE: ${{ inputs.mode == 'synthetic' }}
+          RUN_DEBUG: ${{ runner.debug }}
         run: |
           set -euo pipefail
-          if [[ -n "$SOURCE_REPOSITORIES" &&
-                ! "$SOURCE_REPOSITORIES" =~ ^[a-zA-Z0-9_.-]+(,[a-zA-Z0-9_.-]+)*$ ]]; then
-            echo "Use a comma-separated list of repository names without spaces." >&2
+          if [[ "$TRUSTED_DISPATCH" != true || -n "$RUN_DEBUG" ]]; then
+            echo 'Dispatch rejected.' >&2
             exit 1
           fi
-
-      - name: Issue a read-only token for additional source repositories
-        if: inputs.source_repositories != ''
-        id: source
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+          if [[ "$ENABLED_MODE" != true ]]; then
+            echo 'Controlled execution is unavailable.' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          client-id: ${{ secrets.source_app_client_id }}
-          private-key: ${{ secrets.source_app_private_key }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ inputs.source_repositories }}
-          permission-contents: read
-
-      - name: Build and bundle
-        uses: Lovappen/tryfun-tavern-ci/.github/actions/bundle@2cb876ef7226697f235bd97d17b5e716890a567b
-        with:
-          target: ${{ inputs.target }}
-          source-directory: caller-source
-          source-token: ${{ steps.source.outputs.token }}
-          maven-settings: ${{ secrets.maven_settings_xml }}
-
-      - name: Verify commit and bundle, then publish in the calling repository
-        id: release
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify synthetic bundle
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BUILD_TARGET: ${{ inputs.target }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/tavern-ci/bundle"
-          for name in bundle.tar.gz build.json; do
-            test -f "$name"
-            test ! -L "$name"
-          done
-          digest=$(sha256sum bundle.tar.gz | cut -d ' ' -f 1)
-          jq -e --arg sha "$GITHUB_SHA" --arg target "$BUILD_TARGET" --arg digest "$digest" \
-            '.source_sha == $sha and .target == $target and .bundle_sha256 == $digest' build.json > /dev/null
-
-          gh api "repos/$GITHUB_REPOSITORY" | jq -e '.private and (.fork | not)' > /dev/null
-          tag="ci-${BUILD_TARGET}-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-            -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null
-          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)
-          test "$tag_sha" = "$GITHUB_SHA"
-          gh release create "$tag" bundle.tar.gz build.json --verify-tag --draft --prerelease \
-            --repo "$GITHUB_REPOSITORY" --title "CI $BUILD_TARGET $GITHUB_SHA" \
-            --notes "Source commit: $GITHUB_SHA. Bundle SHA-256: $digest."
-
-          release_id=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
-          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" > "$RUNNER_TEMP/tavern-ci/release-assets.json"
-          for name in bundle.tar.gz build.json; do
-            local_digest=$(sha256sum "$name" | cut -d ' ' -f 1)
-            jq -e --arg name "$name" --arg digest "sha256:$local_digest" \
-              'any(.[]; .name == $name and .state == "uploaded" and .digest == $digest)' \
-              "$RUNNER_TEMP/tavern-ci/release-assets.json" > /dev/null
-          done
-          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
-          release_url=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
-          printf 'release_url=%s\n' "$release_url" >> "$GITHUB_OUTPUT"
-
-      - name: Clean the checkout and local bundle
-        if: always()
-        shell: bash
-        run: rm -rf -- "$GITHUB_WORKSPACE/caller-source" "$RUNNER_TEMP/tavern-ci"
+        run: bash .github/tavern-ci/build.sh

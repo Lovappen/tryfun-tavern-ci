@@ -35,24 +35,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Build and bundle the synthetic fixture
-        uses: ./.github/actions/bundle
-        with:
-          target: smoke
-          source-directory: .
-      - name: Verify the manifest and archive
+      - name: Verify synthetic bundle
         shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/tavern-ci/bundle"
-          digest=$(sha256sum bundle.tar.gz | cut -d ' ' -f 1)
-          jq -e --arg sha "$GITHUB_SHA" --arg digest "$digest" \
-            '.source_sha == $sha and .target == "smoke" and .bundle_sha256 == $digest' build.json
-          diff -u <(printf './\n./synthetic.txt\n') <(tar -tzf bundle.tar.gz)
-          diff -u <(printf 'Synthetic bundle for %s\n' "$GITHUB_SHA") \
-            <(tar -xOzf bundle.tar.gz ./synthetic.txt)
-
-      - name: Clean the local synthetic bundle
-        if: always()
-        shell: bash
-        run: rm -rf -- "$RUNNER_TEMP/tavern-ci"
+        run: bash .github/tavern-ci/build.sh
