@@ -1,0 +1,86 @@
+name: Verify Tavern Admin Vue
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tavern-vue-verify
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.repository == 'Lovappen/tryfun-tavern-ci' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Guard runner state
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -n "$RUN_DEBUG" ]]; then
+            echo 'Debug execution is rejected.' >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Verify snapshot and build Admin Vue
+        env:
+          VUE_TAVERN_SOURCE_SHA: ${{ secrets.VUE_TAVERN_SOURCE_SHA }}
+          VUE_TAVERN_SOURCE_SNAPSHOT_URL: ${{ secrets.VUE_TAVERN_SOURCE_SNAPSHOT_URL }}
+          CI: 'true'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          scratch="$(mktemp -d "$RUNNER_TEMP/tavern-vue.XXXXXXXX")"
+          printf 'TAVERN_SCRATCH=%s\n' "$scratch" >>"$GITHUB_ENV"
+          mkdir -p "$scratch/home" "$scratch/npm-cache" "$scratch/xdg-data" "$scratch/xdg-cache" "$scratch/out"
+
+          if ! python3 snapshots.py extract --secret-prefix VUE_ "$scratch/src" >/dev/null 2>&1; then
+            echo 'Stage [snapshot]: failed (refresh 5-minute snapshot and retry)'
+            exit 1
+          fi
+          rm -rf -- "$scratch/src/.git"
+          echo 'Stage [snapshot]: passed'
+
+          if ! (cd "$scratch/src" && sha256sum --check --quiet SOURCE-SHA256SUMS) >/dev/null 2>&1; then
+            echo 'Stage [manifest]: failed'
+            exit 1
+          fi
+          echo 'Stage [manifest]: passed'
+
+          if ! (
+            cd "$scratch/src"
+            HOME="$scratch/home" \
+            npm_config_cache="$scratch/npm-cache" \
+            XDG_DATA_HOME="$scratch/xdg-data" \
+            XDG_CACHE_HOME="$scratch/xdg-cache" \
+            bash .github/tavern-ci/build-vue.sh "$scratch/out"
+          ) >/dev/null 2>&1; then
+            echo 'Stage [admin-vue]: failed'
+            exit 1
+          fi
+          echo 'Stage [admin-vue]: passed'
+
+      - name: Clean workspace
+        if: always()
+        run: |
+          set +x
+          rm -rf -- "${TAVERN_SCRATCH:-}" "$RUNNER_TEMP"/tavern-vue.* >/dev/null 2>&1 || true

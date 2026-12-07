@@ -16,13 +16,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Validate workflows and fixture script
+      - name: Validate workflows and scripts
         shell: bash
         run: |
           set -euo pipefail
           GOBIN="$RUNNER_TEMP" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           "$RUNNER_TEMP/actionlint"
           shellcheck .github/tavern-ci/build.sh
+          python3 -m py_compile snapshots.py
+          python3 snapshots.py dispatch --workflow verify.yml --sha 0000000000000000000000000000000000000000 --dry-run >/dev/null
 
   package:
     needs: lint
