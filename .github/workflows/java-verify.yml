@@ -40,8 +40,7 @@ jobs:
       github.repository == 'Lovappen/tryfun-tavern-ci' &&
       github.ref == 'refs/heads/main' &&
       github.event_name == 'workflow_dispatch' &&
-      (inputs.suite == 'java' || inputs.suite == 'all') &&
-      (inputs.components == 'both' || inputs.components == matrix.component)
+      (inputs.suite == 'java' || inputs.suite == 'all')
     name: java-${{ matrix.component }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -49,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [chatbot, admin-java]
+        component: ${{ inputs.components == 'chatbot' && fromJSON('["chatbot"]') || inputs.components == 'admin-java' && fromJSON('["admin-java"]') || fromJSON('["chatbot","admin-java"]') }}
     defaults:
       run:
         shell: bash
@@ -126,9 +125,6 @@ jobs:
           echo 'Stage [manifest]: passed'
 
           if [[ "$COMPONENT" == "admin-java" && "$CHECK_WORLDBOOK_MYSQL" == "true" ]]; then
-            mysql_pw="$(openssl rand -hex 16)"
-            # Note: build.sh tests expect tavern_ci / local-ci-fixture on 127.0.0.1:33306
-            unset mysql_pw
             docker run -d --name "$mysql_name" -p 127.0.0.1:33306:3306 \
               -e MYSQL_RANDOM_ROOT_PASSWORD=yes \
               -e MYSQL_DATABASE=tavern_ci \
